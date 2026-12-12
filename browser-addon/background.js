@@ -191,6 +191,9 @@ async function variants(url) {
     return out.filter((x, k) => out.findIndex(y => y.h === x.h) === k);
   } catch { return null; }
 }
+// Instagram and Facebook hand one file out in pieces, each piece a different
+// address (bytestart/byteend): without this, one video fills the list twenty times over.
+const base = u => { try { const x = new URL(u); x.searchParams.delete("bytestart"); x.searchParams.delete("byteend"); return x.href; } catch { return u; } };
 chrome.webRequest.onHeadersReceived.addListener(d => {
   if (d.tabId < 0 || d.statusCode >= 300) return;
   const h = n => ((d.responseHeaders || []).find(x => x.name.toLowerCase() === n) || {}).value || "";
@@ -200,7 +203,7 @@ chrome.webRequest.onHeadersReceived.addListener(d => {
   const direct = /^(video|audio)\//.test(type) && !/mp2t|iso\.segment/.test(type) && !/\.(ts|m4s)(\?|$)/.test(d.url) && size > 200000
     && !/\/videoplayback\?/.test(d.url); // pieces of a split stream are no use alone
   if (!list && !direct) return;
-  if (!list) { change(d.tabId, a => a.some(x => x.url === d.url) ? null : [...a, { url: d.url, frame: d.frameId, kind: kind(type, d.url), h: 0, size, at: Date.now() }].slice(-20)); return; }
+  if (!list) { change(d.tabId, a => a.some(x => base(x.url) === base(d.url)) ? null : [...a, { url: d.url, frame: d.frameId, kind: kind(type, d.url), h: 0, size, at: Date.now() }].slice(-20)); return; }
   (async () => {
     if ((await media(d.tabId)).some(x => x.url === d.url || x.from === d.url)) return;
     const v = await variants(d.url);
