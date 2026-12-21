@@ -140,6 +140,17 @@ Pelican Down registers its browser link for Chrome, Edge, Chromium, Brave and Vi
 system. Hold **Alt** while clicking a link to let the browser keep it, or **Ctrl** to send it to
 Pelican Down anyway (both can be changed in Settings).
 
+### Firefox add-on (MV3)
+
+A Manifest V3 add-on for Firefox 140+ lives in [`firefox-addon/`](firefox-addon/README.md), built
+for [Pelican Down](https://github.com/myominnoo/pelican-down) with parity with the Chromium add-on
+plus blocking `webRequest.onHeadersReceived` capture, Container Tab cookie support
+(`cookieStoreId`), and cross-platform Mozilla Native Messaging registration (native and Flatpak on
+Linux via `packaging/linux/register-firefox-host.sh`). Load `firefox-addon/manifest.json`
+temporarily via `about:debugging#/runtime/this-firefox` (or build an `.xpi` with
+`npx web-ext build --source-dir firefox-addon`). See
+[`firefox-addon/README.md`](firefox-addon/README.md) for setup, permissions, and packaging details.
+
 ## Videos
 
 Over a video on a web page, a small bar offers **Download this video** with every quality it
