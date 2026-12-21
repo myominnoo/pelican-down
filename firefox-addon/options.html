@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Pelican Down — Extension Settings</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body class="options">
+  <main class="options-shell">
+    <header class="app-header">
+      <img class="logo" src="icon48.png" alt="" width="32" height="32">
+      <div class="title-group">
+        <h1>Pelican Down Extension Settings</h1>
+        <p id="conn-status" class="status-line" role="status" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="conn-text">Checking desktop bridge...</span>
+        </p>
+      </div>
+      <span id="opt-version" class="mono hint"></span>
+    </header>
+
+    <nav class="nav-links" aria-label="Settings sections">
+      <a href="#section-connection">Connection</a>
+      <a href="#section-capture">Interception &amp; Filters</a>
+      <a href="#section-app">Desktop App Snapshot</a>
+      <a href="#section-config">Import / Export</a>
+      <a href="#section-diagnostics">Diagnostics &amp; Logs</a>
+    </nav>
+
+    <section class="card" id="section-connection" aria-labelledby="h-connection">
+      <h2 id="h-connection">Bridge &amp; Native Host</h2>
+      <dl class="facts">
+        <dt>Loopback endpoint</dt>
+        <dd class="mono">http://127.0.0.1:41777</dd>
+        <dt>Native host ID</dt>
+        <dd class="mono">io.github.myominnoo.pelican_down.link</dd>
+        <dt>Expected add-on version</dt>
+        <dd id="fact-addon-ready" class="mono">—</dd>
+        <dt>Site access permission</dt>
+        <dd id="fact-perm">Checking...</dd>
+        <dt>Conflicting manager</dt>
+        <dd id="fact-rival">None detected</dd>
+      </dl>
+      <div class="btn-row">
+        <button type="button" id="btn-ping" class="primary">Check connection</button>
+        <button type="button" id="btn-wake">Wake desktop app</button>
+        <button type="button" id="btn-perm" hidden>Allow site access</button>
+        <span id="conn-msg" class="inline-status" role="status" aria-live="polite"></span>
+      </div>
+      <p class="hint">Tokens and privileged CLI controls stay private inside the desktop app; the extension only suggests downloads for confirmation.</p>
+    </section>
+
+    <form id="options-form" class="card" aria-labelledby="h-capture">
+      <h2 id="h-capture">Interception &amp; Filters (Stored in Firefox)</h2>
+      <label class="switch-row" for="opt-paused">
+        <span>Pause automatic capture for this browser</span>
+        <input type="checkbox" id="opt-paused">
+      </label>
+      <div class="grid-2">
+        <div class="field">
+          <label for="opt-min-size">Minimum file size (bytes, 0 = no limit)</label>
+          <input type="number" id="opt-min-size" min="0" step="1024" value="0">
+        </div>
+        <div class="field">
+          <label for="opt-theme">Popup &amp; settings theme override</label>
+          <input type="text" id="opt-theme" list="theme-choices" placeholder="system">
+          <datalist id="theme-choices">
+            <option value="system">Follow browser / app</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </datalist>
+        </div>
+      </div>
+      <p class="hint">Extension, domain, and URL wildcard filters are managed centrally in Pelican Down Settings so Chrome, Edge, and Firefox stay in sync.</p>
+      <div class="btn-row">
+        <button type="submit" class="primary">Save preferences</button>
+        <span id="save-msg" class="inline-status" role="status" aria-live="polite"></span>
+      </div>
+    </form>
+
+    <section class="card" id="section-app" aria-labelledby="h-app">
+      <h2 id="h-app">Desktop App Rules (Read-Only Snapshot from Last Ping)</h2>
+      <dl class="facts">
+        <dt>Browser capture enabled</dt>
+        <dd id="fact-capture">—</dd>
+        <dt>Extensions (auto_exts)</dt>
+        <dd id="fact-exts" class="mono">—</dd>
+        <dt>Skipped sites (skip_sites)</dt>
+        <dd id="fact-skip" class="mono">—</dd>
+        <dt>Skipped addresses (skip_addrs)</dt>
+        <dd id="fact-addrs" class="mono">—</dd>
+        <dt>Prevent / force keys</dt>
+        <dd id="fact-keys">—</dd>
+        <dt>Context menu / video bar</dt>
+        <dd id="fact-ui">—</dd>
+        <dt>Video prefetch</dt>
+        <dd id="fact-prefetch">—</dd>
+        <dt>Video bar skip list</dt>
+        <dd id="fact-panel-skip" class="mono">—</dd>
+      </dl>
+      <p class="hint">Download paths, parallel chunks (max_conn), proxy mode, speed limits, quotas, and queues are configured inside the Pelican Down desktop app.</p>
+    </section>
+
+    <section class="card" id="section-config" aria-labelledby="h-config">
+      <h2 id="h-config">Import, Export &amp; Reset</h2>
+      <div class="btn-row">
+        <button type="button" id="btn-export">Export JSON config</button>
+        <button type="button" id="btn-import">Import JSON config</button>
+        <input type="file" id="import-file" accept="application/json,.json" hidden>
+        <button type="button" id="btn-reset">Reset defaults</button>
+        <button type="button" id="btn-reset-confirm" class="primary" hidden>Confirm reset</button>
+        <button type="button" id="btn-reset-cancel" hidden>Cancel</button>
+      </div>
+      <span id="cfg-msg" class="inline-status" role="status" aria-live="polite"></span>
+    </section>
+
+    <details class="card" id="section-diagnostics" open>
+      <summary id="h-diagnostics">Diagnostics &amp; Logs</summary>
+      <dl class="facts">
+        <dt>Last native host error</dt>
+        <dd id="diag-last-error" class="mono">—</dd>
+        <dt>Stored log entries</dt>
+        <dd id="diag-count" class="mono">0 / 200</dd>
+      </dl>
+      <div class="btn-row">
+        <label class="hint" for="log-filter">Level</label>
+        <select id="log-filter" class="log-filter" aria-label="Filter logs by level">
+          <option value="ALL">All</option>
+          <option value="WARN">Warnings &amp; Errors</option>
+          <option value="ERROR">Errors only</option>
+        </select>
+        <button type="button" id="btn-logs-refresh">Refresh</button>
+        <button type="button" id="btn-logs-copy">Copy logs</button>
+        <button type="button" id="btn-logs-export">Export .json</button>
+        <button type="button" id="btn-logs-clear">Clear logs</button>
+        <span id="log-msg" class="inline-status" role="status" aria-live="polite"></span>
+      </div>
+      <div id="log-list" class="log-list" role="log" aria-live="polite" aria-label="Diagnostic log entries"></div>
+    </details>
+  </main>
+
+  <script type="module" src="options.js"></script>
+</body>
+</html>
