@@ -68,12 +68,19 @@ impl NetErr {
 }
 
 pub fn client(o: &Options) -> Result<Client, String> {
+    client_with_timeout(o, o.timeout.max(5), false)
+}
+
+fn client_with_timeout(o: &Options, secs: u64, probe_mode: bool) -> Result<Client, String> {
     let mut b = Client::builder()
-        .timeout(Duration::from_secs(o.timeout.max(5)))
-        .connect_timeout(Duration::from_secs(o.timeout.max(5)))
+        .timeout(Duration::from_secs(secs))
+        .connect_timeout(Duration::from_secs(if probe_mode { secs.min(5) } else { secs }))
         // separate connections, not one shared HTTP/2 connection
         .http1_only()
         .redirect(reqwest::redirect::Policy::limited(15));
+    if probe_mode {
+        b = b.pool_max_idle_per_host(0);
+    }
     match o.proxy {
         ProxyMode::None => b = b.no_proxy(),
         ProxyMode::System => {
@@ -105,21 +112,41 @@ pub fn client(o: &Options) -> Result<Client, String> {
     b.build().map_err(|e| e.to_string())
 }
 
-fn get(c: &Client, r: &Req, url: &str) -> reqwest::blocking::RequestBuilder {
-    let mut q = c.get(url).header("User-Agent", &r.user_agent).header("Accept", "*/*").header("Accept-Encoding", "identity");
-    if !r.referer.is_empty() {
-        q = q.header("Referer", &r.referer);
+fn clean_header(raw: &str) -> Option<String> {
+    let s: String = raw.chars().filter(|&c| c >= '\x20' && c != '\x7f' && c.is_ascii()).collect();
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    reqwest::header::HeaderValue::from_str(trimmed).ok().map(|_| trimmed.to_string())
+}
+
+fn req_with_headers(mut q: reqwest::blocking::RequestBuilder, r: &Req, url: &str) -> reqwest::blocking::RequestBuilder {
+    q = q.header("Accept", "*/*").header("Accept-Encoding", "identity");
+    if let Some(ua) = clean_header(&r.user_agent) {
+        q = q.header("User-Agent", ua);
+    }
+    if let Some(ref_val) = clean_header(&r.referer) {
+        q = q.header("Referer", ref_val);
     }
     // sign-in details only go to the site they belong to
     if host_of(url) == host_of(&r.url) {
-        if !r.cookies.is_empty() {
-            q = q.header("Cookie", &r.cookies);
+        if let Some(ck) = clean_header(&r.cookies) {
+            q = q.header("Cookie", ck);
         }
         if !r.user.is_empty() {
             q = q.basic_auth(&r.user, Some(&r.pass));
         }
     }
     q
+}
+
+fn get(c: &Client, r: &Req, url: &str) -> reqwest::blocking::RequestBuilder {
+    req_with_headers(c.get(url), r, url)
+}
+
+fn head_req(c: &Client, r: &Req, url: &str) -> reqwest::blocking::RequestBuilder {
+    req_with_headers(c.head(url), r, url)
 }
 fn send(q: reqwest::blocking::RequestBuilder) -> Result<Response, NetErr> {
     let resp = q.send().map_err(|e| {
@@ -189,6 +216,62 @@ pub fn open(c: &Client, r: &Req, from: u64, to: Option<u64>, check: &str) -> Res
         ctype,
         body: Box::new(resp),
     })
+}
+
+pub struct ProbeMeta {
+    pub size: Option<u64>,
+    pub name: Option<String>,
+    pub resumable: bool,
+}
+
+/// Fast metadata probe for the Add download dialog (bounded 5-8s timeout, HEAD then 1-byte Range GET).
+pub fn probe(o: &Options, r: &Req) -> Result<ProbeMeta, String> {
+    if r.url.starts_with("ftp://") {
+        return open_ftp(r, 0).map(|op| ProbeMeta { size: op.size, name: op.name, resumable: op.ranged }).map_err(|e| e.text());
+    }
+    let secs = o.timeout.clamp(5, 8);
+    let c = client_with_timeout(o, secs, true)?;
+    let extract_meta = |resp: &Response, ranged: bool| -> ProbeMeta {
+        let mut size = resp.content_length();
+        if ranged {
+            let cr = head(resp, "content-range");
+            let (_, total) = cr.trim_start_matches("bytes").trim().split_once('/').unwrap_or(("", ""));
+            size = total.parse().ok();
+        } else if resp.headers().contains_key("transfer-encoding") || resp.headers().contains_key("content-encoding") {
+            size = None;
+        }
+        let mut name = disposition_name(&head(resp, "content-disposition"));
+        let ctype = head(resp, "content-type");
+        if name.is_none() {
+            let n = name_from_url(resp.url().as_str());
+            name = Some(fix_ext(n, &ctype));
+        }
+        let accept_ranges = head(resp, "accept-ranges").to_ascii_lowercase();
+        let resumable = size.is_some() && (ranged || accept_ranges.contains("bytes"));
+        ProbeMeta { size, name, resumable }
+    };
+    let mut head_fallback = None;
+    match send(head_req(&c, r, &r.url).header("Connection", "close")) {
+        Ok(resp) => {
+            let meta = extract_meta(&resp, false);
+            if meta.size.is_some() {
+                return Ok(meta);
+            }
+            head_fallback = Some(meta);
+        }
+        Err(NetErr::Retry(msg)) => return Err(msg),
+        Err(NetErr::Fatal(_) | NetErr::Changed | NetErr::Helper) => {}
+    }
+    match send(get(&c, r, &r.url).header("Range", "bytes=0-0").header("Connection", "close")) {
+        Ok(resp) => Ok(extract_meta(&resp, resp.status().as_u16() == 206)),
+        Err(e) => {
+            if let Some(meta) = head_fallback {
+                Ok(meta)
+            } else {
+                Err(e.text())
+            }
+        }
+    }
 }
 
 /// A page-like address that serves a known file type gets that type's ending.

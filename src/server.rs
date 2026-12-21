@@ -44,24 +44,47 @@ fn running() -> bool {
 pub fn native_host() {
     let mut len = [0u8; 4];
     let (mut i, mut o) = (std::io::stdin(), std::io::stdout());
-    if i.read_exact(&mut len).is_err() || u32::from_le_bytes(len) > 4096 {
+    if let Err(e) = i.read_exact(&mut len) {
+        platform::bridge_log("native-host", "read_len", "error", &e.to_string());
         return;
     }
-    let mut b = vec![0u8; u32::from_le_bytes(len) as usize];
-    if i.read_exact(&mut b).is_err() {
+    let n = u32::from_le_bytes(len);
+    if n > 4096 {
+        platform::bridge_log("native-host", "read_len", "error", &format!("oversize len={n}"));
         return;
     }
+    let mut b = vec![0u8; n as usize];
+    if let Err(e) = i.read_exact(&mut b) {
+        platform::bridge_log("native-host", "read_body", "error", &e.to_string());
+        return;
+    }
+    let cmd = serde_json::from_slice::<serde_json::Value>(&b)
+        .ok()
+        .and_then(|j| j["cmd"].as_str().map(String::from))
+        .unwrap_or_default();
     let mut ok = running();
-    if !ok && serde_json::from_slice::<serde_json::Value>(&b).is_ok_and(|j| j["cmd"] == "start") {
-        platform::start_hidden();
-        for _ in 0..60 {
-            std::thread::sleep(Duration::from_millis(200));
-            ok = running();
-            if ok {
-                break;
+    platform::bridge_log("native-host", "request", if ok { "already_running" } else { "received" }, &format!("cmd={cmd}"));
+    if !ok && cmd == "start" {
+        match platform::start_hidden() {
+            Ok(_pid) => {
+                for step in 0..40 {
+                    std::thread::sleep(Duration::from_millis(150));
+                    ok = running();
+                    if ok {
+                        platform::bridge_log("native-host", "wait_ready", "ok", &format!("polls={}", step + 1));
+                        break;
+                    }
+                }
+                if !ok {
+                    platform::bridge_log("native-host", "wait_ready", "timeout", "port_not_ready_after_6s");
+                }
+            }
+            Err(_) => {
+                ok = false;
             }
         }
     }
+    platform::bridge_log("native-host", "reply", if ok { "ok" } else { "error" }, &format!("cmd={cmd} ok={ok}"));
     let r = serde_json::json!({ "ok": ok }).to_string();
     let _ = o.write_all(&(r.len() as u32).to_le_bytes()).and_then(|_| o.write_all(r.as_bytes())).and_then(|_| o.flush());
 }
@@ -180,6 +203,14 @@ pub fn start(e: &Arc<Engine>) -> bool {
     true
 }
 
+fn parse_incoming(raw: &[u8]) -> Result<Incoming, serde_json::Error> {
+    let mut v: serde_json::Value = serde_json::from_slice(raw)?;
+    if let serde_json::Value::Object(ref mut m) = v {
+        m.retain(|_, val| !val.is_null());
+    }
+    serde_json::from_value(v)
+}
+
 fn handle(e: &Arc<Engine>, mut s: TcpStream) -> std::io::Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(3)))?;
     let mut buf = vec![];
@@ -200,6 +231,7 @@ fn handle(e: &Arc<Engine>, mut s: TcpStream) -> std::io::Result<()> {
     };
     let len: usize = get("content-length").parse().unwrap_or(0);
     if len > 1 << 20 {
+        platform::bridge_log("http-bridge", "request", "413", &format!("oversize content-length={len}"));
         return reply(&mut s, 413, "{}");
     }
     while buf.len() < cut + len {
@@ -212,18 +244,19 @@ fn handle(e: &Arc<Engine>, mut s: TcpStream) -> std::io::Result<()> {
     let line = head.lines().next().unwrap_or("").to_string();
     let host = get("host");
     if host != format!("127.0.0.1:{}", port()) {
+        platform::bridge_log("http-bridge", "request", "403", &format!("bad host={host}"));
         return reply(&mut s, 403, "{}");
     }
     let origin = get("origin");
     let ext = origin.starts_with("chrome-extension://") || origin.starts_with("moz-extension://");
-    let body = serde_json::from_slice::<Incoming>(&buf[cut..cut + len]);
+    let body = parse_incoming(&buf[cut..cut + len]);
     if line.starts_with("GET /ping ") {
         let o = e.opts();
         let ua = get("user-agent");
-        let me = if ua.contains("Edg/") { "Microsoft Edge" } else if ua.contains("OPR/") { "Opera" } else if ua.contains("Chrome/") { "Google Chrome" } else { "Other Chromium browsers" };
+        let me = if ua.contains("Firefox/") { "Mozilla Firefox" } else if ua.contains("Edg/") { "Microsoft Edge" } else if ua.contains("OPR/") { "Opera" } else if ua.contains("Chrome/") { "Google Chrome" } else { "Other Chromium browsers" };
         let on = o.browser_capture && o.browsers.iter().find(|b| b.0 == me).map(|b| b.1).unwrap_or(true);
         let v = get("x-pelican-down-addon");
-        let old = v.is_empty() && ua.contains("Chrome/") && (ext || get("sec-fetch-site") == "none");
+        let old = v.is_empty() && (ua.contains("Chrome/") || ua.contains("Firefox/")) && (ext || get("sec-fetch-site") == "none");
         if (!v.is_empty() || old) && v.len() < 20 {
             let v = if old { "1.0".to_string() } else { v };
             *RIVAL.lock().unwrap() = percent_encoding::percent_decode_str(&get("x-pelican-down-rival")).decode_utf8_lossy().chars().take(80).collect();
@@ -232,7 +265,12 @@ fn handle(e: &Arc<Engine>, mut s: TcpStream) -> std::io::Result<()> {
             let stale = v != addon_version();
             static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if stale && !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                e.push(Ev::Note(format!("{me} uses an old add-on.\n1. Open its extensions page.\n2. Press the round arrow on the Pelican Down card.\n3. Reload your web page.")));
+                let msg = if me == "Mozilla Firefox" {
+                    format!("{me} uses an old add-on.\n1. Open about:addons (or about:debugging) and reload Pelican Down.\n2. Reload your web page.")
+                } else {
+                    format!("{me} uses an old add-on.\n1. Open its extensions page.\n2. Press the round arrow on the Pelican Down card.\n3. Reload your web page.")
+                };
+                e.push(Ev::Note(msg));
                 platform::show(true);
             }
         }
@@ -247,11 +285,13 @@ fn handle(e: &Arc<Engine>, mut s: TcpStream) -> std::io::Result<()> {
     if line.starts_with("POST /video ") && ext {
         let page = body.map(|i| i.url).unwrap_or_default();
         if !page.starts_with("http") || !is_link(&page) {
+            platform::bridge_log("http-bridge", "video", "400", &format!("invalid url={}", platform::sanitize_url_for_log(&page)));
             return reply(&mut s, 400, "{}");
         }
         return reply(&mut s, 200, &crate::video::list(e, &page).to_string());
     }
     if !(cli || line.starts_with("POST /add ") && ext) {
+        platform::bridge_log("http-bridge", "request", "403", &format!("denied line={line} origin={origin}"));
         return reply(&mut s, 403, "{}");
     }
     match body {
@@ -262,18 +302,37 @@ fn handle(e: &Arc<Engine>, mut s: TcpStream) -> std::io::Result<()> {
                 i.links.retain(|l| is_link(l));
                 i.links.truncate(2000);
                 if !i.links.is_empty() {
+                    let count = i.links.len();
+                    platform::bridge_log("http-bridge", "add", "200", &format!("origin={origin} links_count={count}"));
                     e.push(Ev::Links(i.links));
                     platform::show(true);
                     return reply(&mut s, 200, r#"{"app":"pelican-down-ok"}"#);
                 }
                 if !is_link(&i.url) {
+                    platform::bridge_log("http-bridge", "add", "400", &format!("invalid url={}", platform::sanitize_url_for_log(&i.url)));
                     return reply(&mut s, 400, "{}");
                 }
             }
+            platform::bridge_log(
+                "http-bridge",
+                if cli { "cli" } else { "add" },
+                "200",
+                &format!(
+                    "url={} filename={} has_cookies={} has_referer={} links_count={}",
+                    platform::sanitize_url_for_log(&i.url),
+                    i.filename,
+                    !i.cookies.is_empty(),
+                    !i.referer.is_empty(),
+                    i.links.len()
+                ),
+            );
             accept(e, i);
             reply(&mut s, 200, r#"{"app":"pelican-down-ok"}"#)
         }
-        Err(_) => reply(&mut s, 400, "{}"),
+        Err(err) => {
+            platform::bridge_log("http-bridge", "add", "400", &format!("json_error={err} len={len}"));
+            reply(&mut s, 400, "{}")
+        }
     }
 }
 fn reply(s: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()> {
