@@ -34,6 +34,7 @@ pub struct InfoD {
     item: Item,
     probe: Slot<Result<Probe, String>>,
     state: Option<Result<Probe, String>>,
+    started: std::time::Instant,
     typed_name: bool,
     remember: bool,
     later: bool,
@@ -252,6 +253,11 @@ const AUTO: &str = "Automatic";
 impl App {
     pub fn begin_add(&mut self, url: String, inc: Option<Incoming>) {
         let inc = inc.unwrap_or(Incoming { url: url.clone(), ..Default::default() });
+        let front = inc.front;
+        if front {
+            self.hide_first = false;
+            platform::show(true);
+        }
         let dup = self.e.state().items.iter().find(|i| i.url == url).map(|i| i.id);
         if let Some(id) = dup {
             match self.opts.dup_link {
@@ -263,7 +269,14 @@ impl App {
                         self.resume(id);
                     }
                 }
-                _ => self.open(Kind::Dup(id, Box::new(inc))),
+                _ => {
+                    self.open(Kind::Dup(id, Box::new(inc)));
+                    if front {
+                        if let Some(d) = self.dialogs.last_mut() {
+                            d.focus = true;
+                        }
+                    }
+                }
             }
             return;
         }
@@ -293,20 +306,64 @@ impl App {
             }
             return;
         }
+        let started = std::time::Instant::now();
         let probe: Slot<Result<Probe, String>> = Default::default();
+        platform::bridge_log(
+            "add-dialog",
+            "open",
+            "ok",
+            &format!(
+                "url={} filename={} has_cookies={} has_referer={} front={}",
+                platform::sanitize_url_for_log(&i.url),
+                i.name,
+                !i.cookies.0.is_empty(),
+                !i.referer.is_empty(),
+                inc.front
+            ),
+        );
         if let Some(p) = crate::video::parse(&i.url) {
-            *probe.lock().unwrap() = Some(Ok(Probe { size: p.size, name: None, resumable: true }));
+            *probe.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(Probe { size: p.size, name: None, resumable: true }));
         } else if !self.e.demo {
             let (p, o, r, e) = (probe.clone(), self.opts.clone(), net_req(&i, &self.opts), self.e.clone());
             std::thread::spawn(move || {
-                let v = net::client(&o).and_then(|c| net::open(&c, &r, 0, None, "").map_err(|e| e.text())).map(|o| Probe { size: o.size, name: o.name, resumable: o.ranged });
-                *p.lock().unwrap() = Some(v);
+                let t0 = std::time::Instant::now();
+                let url_log = platform::sanitize_url_for_log(&r.url);
+                let v = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    net::probe(&o, &r).map(|m| Probe { size: m.size, name: m.name, resumable: m.resumable })
+                })) {
+                    Ok(res) => res,
+                    Err(_) => Err("Failed to read file details.".into()),
+                };
+                let ms = t0.elapsed().as_millis();
+                match &v {
+                    Ok(meta) => platform::bridge_log(
+                        "add-dialog",
+                        "probe",
+                        "ok",
+                        &format!("ms={ms} size={:?} resumable={} url={url_log}", meta.size, meta.resumable),
+                    ),
+                    Err(err) => platform::bridge_log(
+                        "add-dialog",
+                        "probe",
+                        "error",
+                        &format!("ms={ms} err={err} url={url_log}"),
+                    ),
+                }
+                *p.lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
                 e.repaint();
             });
         }
         let queue = self.e.state().queues.first().map(|q| q.name.clone()).unwrap_or_default();
         let remember = self.opts.categories.iter().any(|c| c.name == i.category && c.remember);
-        self.open(Kind::Info(Box::new(InfoD { item: i, probe, state: None, typed_name: typed, remember, later: false, queue, hangup: inc.hangup_after, front: inc.front })));
+        let front = inc.front;
+        self.open(Kind::Info(Box::new(InfoD { item: i, probe, state: None, started, typed_name: typed, remember, later: false, queue, hangup: inc.hangup_after, front })));
+        if front {
+            self.hide_first = false;
+            if let Some(d) = self.dialogs.last_mut() {
+                d.focus = true;
+            }
+            platform::show(true);
+        }
     }
 
     /// Opens one window for a check picture.
@@ -344,15 +401,33 @@ impl App {
             let (title, size) = self.frame_of(&d.kind);
             let mut open = true;
             let kind = &mut d.kind;
-            if self.embed {
-                egui::Window::new(title).id(Id::new(("dlg", d.id))).default_size(size).default_pos(pos2(120.0, 8.0)).resizable(true).collapsible(false).open(&mut open).show(ctx, |ui| {
+            if self.embed || cfg!(target_os = "linux") {
+                let pos = if self.embed {
+                    pos2(120.0, 8.0)
+                } else {
+                    let c = ctx.screen_rect().center();
+                    pos2((c.x - size.x * 0.5).max(16.0), (c.y - size.y * 0.5).max(40.0))
+                };
+                let focus = std::mem::take(&mut d.focus);
+                let mut win = egui::Window::new(title).id(Id::new(("dlg", d.id))).default_pos(pos).collapsible(false).open(&mut open);
+                win = if matches!(kind, Kind::Complete(_)) {
+                    win.default_width(size.x).min_width(460.0).resizable(false)
+                } else {
+                    win.default_size(size).resizable(true)
+                };
+                let resp = win.show(ctx, |ui| {
                     ui.set_max_width(size.x - 14.0);
                     if !self.body(ui, kind) {
                         d.open = false;
                     }
                 });
+                if focus {
+                    if let Some(r) = resp {
+                        ctx.move_to_top(r.response.layer_id);
+                    }
+                }
             } else {
-                let mut b = ViewportBuilder::default().with_title(title).with_inner_size(size).with_min_inner_size([300.0, 110.0]);
+                let mut b = ViewportBuilder::default().with_app_id("pelican-down").with_title(title).with_inner_size(size).with_min_inner_size([300.0, 110.0]);
                 if matches!(kind, Kind::Progress(_)) && self.opts.progress_minimized {
                     b = b.with_active(false);
                 }
@@ -379,7 +454,7 @@ impl App {
                             }
                             return;
                         }
-                        let fit = matches!(kind, Kind::Progress(_));
+                        let fit = matches!(kind, Kind::Progress(_) | Kind::Complete(_));
                         let used = ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                             ui.vertical(|ui| {
                                 if !self.body(ui, kind) {
@@ -442,7 +517,7 @@ impl App {
                 let (n, f) = name(p.id);
                 return (format!("{}{n}", f.map(|f| format!("{:.0}% ", f * 100.0)).unwrap_or_default()), vec2(540.0, 360.0));
             }
-            Kind::Complete(_) => ("Download done", 480.0, 210.0),
+            Kind::Complete(_) => ("Download done", 500.0, 240.0),
             Kind::Props(_) => ("Properties", 540.0, 520.0),
             Kind::Options(_) => ("Settings", 700.0, 540.0),
             Kind::Scheduler(_) => ("Schedule", 700.0, 540.0),
@@ -512,6 +587,7 @@ impl App {
             Kind::Complete(id) => {
                 let Some(i) = self.e.state().get(*id).cloned() else { return false };
                 let mut keep = true;
+                ui.set_min_width(460.0);
                 card(ui, |ui| {
                     ui.horizontal(|ui| {
                         crate::chrome::tile(ui, &i.category, 36.0);
@@ -522,11 +598,13 @@ impl App {
                     });
                     ui.add(Label::new(i.dir.to_string_lossy()).truncate());
                 });
+                ui.add_space(6.0);
                 let mut show = self.opts.show_complete;
                 if switch_row(ui, &mut show, "Show this window") {
                     self.opts.show_complete = show;
                     self.save_opts();
                 }
+                ui.add_space(6.0);
                 foot(ui, |ui| {
                     if primary(ui, true, "Open") {
                         platform::open(&i.path());
@@ -544,6 +622,7 @@ impl App {
                         keep = false;
                     }
                 });
+                ui.add_space(4.0);
                 keep
             }
             Kind::Props(i) => self.props(ui, i),
@@ -793,7 +872,7 @@ impl App {
     }
 
     fn info(&mut self, ui: &mut Ui, d: &mut InfoD) -> bool {
-        if let Some(p) = d.probe.lock().unwrap().take() {
+        if let Some(p) = d.probe.lock().unwrap_or_else(|e| e.into_inner()).take() {
             if let Ok(p) = &p {
                 if let (Some(n), false) = (&p.name, d.typed_name) {
                     d.item.name = clean_name(n);
@@ -802,6 +881,14 @@ impl App {
                 }
             }
             d.state = Some(p);
+        }
+        if d.state.is_none() {
+            if d.started.elapsed() >= std::time::Duration::from_secs(8) {
+                d.state = Some(Err("Timed out reading file details. You can still click Start.".into()));
+                platform::bridge_log("add-dialog", "probe_ui_timeout", "timeout", &platform::sanitize_url_for_log(&d.item.url));
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            }
         }
         let pal = look::pal(ui);
         card(ui, |ui| {

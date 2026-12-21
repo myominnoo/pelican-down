@@ -674,6 +674,7 @@ pub fn show(visible: bool) {
         if visible {
             c.send_viewport_cmd(V::Visible(true));
             c.send_viewport_cmd(V::Minimized(false));
+            c.send_viewport_cmd(V::RequestUserAttention(eframe::egui::UserAttentionType::Informational));
             c.send_viewport_cmd(V::Focus);
         } else if tray_on() {
             c.send_viewport_cmd(V::Visible(false));
@@ -699,8 +700,111 @@ pub fn close_other_copies() {
         }
     }
 }
+fn bridge_log_path() -> PathBuf {
+    if std::env::var_os("PELICAN_DOWN_HOME").is_some() {
+        return data_dir().join("bridge-debug.log");
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        let base = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".local/state"));
+        base.join("pelican-down").join("bridge-debug.log")
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        data_dir().join("bridge-debug.log")
+    }
+}
+pub fn sanitize_url_for_log(raw: &str) -> String {
+    if let Ok(mut u) = url::Url::parse(raw) {
+        if !u.username().is_empty() || u.password().is_some() {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+        }
+        if u.query().is_some() {
+            u.set_query(Some("REDACTED"));
+        }
+        u.set_fragment(None);
+        u.to_string()
+    } else {
+        sanitize_log(raw)
+    }
+}
+pub fn sanitize_log(raw: &str) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static JSON_SEC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)("(?:cookies?|set-cookie|authorization|proxy-authorization|x-token|token|pass(?:word)?|secret|api[_-]?key|session)"\s*:\s*")([^"]*)(")"#).unwrap());
+    static HDR_SEC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(cookie|set-cookie|authorization|proxy-authorization|x-token)\s*[:=]\s*([^;\r\n,]+)").unwrap());
+    static AUTH_SEC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+").unwrap());
+    static URL_USER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(://)[^/@\s]+@").unwrap());
+    static Q_SEC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)([?&](?:token|auth|key|sig|signature|pass|password|cookie|session|access_token)=)([^&\s"']+)"#).unwrap());
+    let flat: String = raw
+        .chars()
+        .take(1024)
+        .map(|c| if matches!(c, '\r' | '\n' | '\0') { ' ' } else { c })
+        .collect();
+    let s = JSON_SEC.replace_all(&flat, "${1}[REDACTED]${3}");
+    let s = HDR_SEC.replace_all(&s, "$1=[REDACTED]");
+    let s = AUTH_SEC.replace_all(&s, "$1 [REDACTED]");
+    let s = URL_USER.replace_all(&s, "${1}[REDACTED]@");
+    Q_SEC.replace_all(&s, "${1}[REDACTED]").into_owned()
+}
+pub fn bridge_log(component: &str, event: &str, status: &str, detail: &str) {
+    use std::ffi::OsString;
+    use std::io::Write;
+    const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+    static LOG_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = bridge_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) >= MAX_LOG_BYTES {
+        let mut b1 = OsString::from(path.as_os_str());
+        b1.push(".1");
+        let mut b2 = OsString::from(path.as_os_str());
+        b2.push(".2");
+        let _ = std::fs::remove_file(&b2);
+        let _ = std::fs::rename(&b1, &b2);
+        let _ = std::fs::rename(&path, &b1);
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let Ok(mut f) = opts.open(&path) else { return };
+    let line = serde_json::json!({
+        "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "component": component,
+        "event": event,
+        "status": status,
+        "detail": sanitize_log(detail),
+    })
+    .to_string();
+    let _ = f.write_all(line.as_bytes()).and_then(|_| f.write_all(b"\n"));
+}
+fn host_exe() -> Option<PathBuf> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Some(appimage) = std::env::var_os("APPIMAGE").map(PathBuf::from) {
+        if appimage.is_absolute() && appimage.is_file() {
+            return Some(appimage);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    if exe.is_absolute() {
+        Some(exe)
+    } else {
+        std::fs::canonicalize(exe).ok()
+    }
+}
 /// Starts this program beside the clock, without the pipes a browser gave us.
-pub fn start_hidden() {
+pub fn start_hidden() -> Result<u32, String> {
     #[cfg(windows)]
     unsafe {
         use std::os::windows::io::AsRawHandle;
@@ -710,10 +814,50 @@ pub fn start_hidden() {
         }
     }
     use std::process::Stdio;
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new(exe).arg("/tray").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let exe = host_exe().ok_or_else(|| {
+        let msg = "cannot resolve executable path".to_string();
+        bridge_log("native-host", "spawn_app", "error", &msg);
+        msg
+    })?;
+    let mut cmd = Command::new(&exe);
+    cmd.arg("/tray").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0000_0200 | 0x0000_0008); // CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        extern "C" {
+            fn setsid() -> i32;
+        }
+        // Detach into a new session so Firefox tearing down native-host never signals or kills the app.
+        unsafe {
+            cmd.pre_exec(|| {
+                if setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            let pid = child.id();
+            bridge_log("native-host", "spawn_app", "ok", &format!("pid={pid} exe={}", exe.display()));
+            Ok(pid)
+        }
+        Err(e) => {
+            let msg = format!("exe={} err={e}", exe.display());
+            bridge_log("native-host", "spawn_app", "error", &msg);
+            Err(msg)
+        }
     }
 }
+/// Fixed Gecko add-on ID for the Firefox MV3 extension.
+pub const FIREFOX_ADDON_ID: &str = "pelican-down@myominnoo.github.io";
+
 /// The id Chromium browsers give an unpacked add-on in this folder.
 pub fn addon_id(dir: &Path) -> String {
     use sha2::Digest;
@@ -721,7 +865,10 @@ pub fn addon_id(dir: &Path) -> String {
     let b: Vec<u8> = if cfg!(windows) { dir.to_string_lossy().encode_utf16().flat_map(u16::to_le_bytes).collect() } else { dir.to_string_lossy().as_bytes().to_vec() };
     sha2::Sha256::digest(b)[..16].iter().flat_map(|x| [x >> 4, x & 15]).map(|x| (b'a' + x) as char).collect()
 }
-/// Lets the add-on in this folder (and only that) start the program.
+fn safe_host_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) && !name.contains("..")
+}
+/// Lets the add-on in this folder (and the Firefox add-on) start the program.
 pub fn register_host(dir: &Path) {
     // tests use their own name, never the person's entry
     let test = std::env::var("PELICAN_DOWN_HOST").ok();
@@ -729,25 +876,88 @@ pub fn register_host(dir: &Path) {
         return;
     }
     let name = test.unwrap_or("io.github.myominnoo.pelican_down.link".into());
-    let Ok(exe) = std::env::current_exe() else { return };
+    if !safe_host_name(&name) {
+        return;
+    }
+    let Some(exe) = host_exe() else { return };
     let mut dirs = vec![dir.to_path_buf()];
     dirs.extend(exe.ancestors().skip(1).map(|p| p.join("browser-addon")).filter(|p| p.join("manifest.json").exists()));
     let who: Vec<String> = dirs.iter().map(|d| format!("chrome-extension://{}/", addon_id(d))).collect();
     let j = serde_json::json!({"name": name, "description": "Starts Pelican Down", "path": exe, "type": "stdio", "allowed_origins": who});
+    let _ = std::fs::create_dir_all(data_dir());
     let file = data_dir().join("native-host.json");
-    if std::fs::write(&file, j.to_string()).is_err() {
+    if std::fs::write(&file, j.to_string()).is_ok() {
+        #[cfg(windows)]
+        for b in [r"Google\Chrome", r"Microsoft\Edge", "Chromium"] {
+            let key = format!(r"HKCU\Software\{b}\NativeMessagingHosts\{name}");
+            let _ = quiet(Command::new("reg").args(["add", &key, "/ve", "/t", "REG_SZ", "/f", "/d"]).arg(&file)).spawn();
+        }
+        // elsewhere each browser reads a copy in its own folder
+        #[cfg(not(windows))]
+        for d in host_dirs() {
+            if d.parent().is_some_and(|p| p.is_dir()) && std::fs::create_dir_all(&d).is_ok() {
+                let _ = std::fs::write(d.join(format!("{name}.json")), j.to_string());
+            }
+        }
+    }
+    register_firefox_host();
+}
+/// Registers the Firefox native messaging host manifest independently of Chromium unpacked add-ons.
+pub fn register_firefox_host() {
+    let test = std::env::var("PELICAN_DOWN_HOST").ok();
+    if std::env::var_os("PELICAN_DOWN_HOME").is_some() && test.is_none() {
+        return;
+    }
+    let name = test.unwrap_or("io.github.myominnoo.pelican_down.link".into());
+    if !safe_host_name(&name) {
+        return;
+    }
+    let Some(exe) = host_exe() else { return };
+    let _ = std::fs::create_dir_all(data_dir());
+    // Firefox rejects `allowed_origins` and requires `allowed_extensions` in its own manifest.
+    let ff = serde_json::json!({"name": name, "description": "Starts Pelican Down", "path": exe, "type": "stdio", "allowed_extensions": [FIREFOX_ADDON_ID]});
+    let body = serde_json::to_string_pretty(&ff).unwrap_or_else(|_| ff.to_string());
+    let write_atomic = |target: &Path, data: &str| -> std::io::Result<()> {
+        let fname = target.file_name().and_then(|n| n.to_str()).unwrap_or("native-host-firefox.json");
+        let tmp = target.with_file_name(format!(".{fname}.{}.tmp", std::process::id()));
+        if let Err(e) = std::fs::write(&tmp, data) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+        if let Err(e) = std::fs::rename(&tmp, target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    };
+    let ff_file = data_dir().join("native-host-firefox.json");
+    if let Err(e) = write_atomic(&ff_file, &body) {
+        bridge_log("native-host", "register_firefox", "error", &format!("path={} err={e}", ff_file.display()));
         return;
     }
     #[cfg(windows)]
-    for b in [r"Google\Chrome", r"Microsoft\Edge", "Chromium"] {
-        let key = format!(r"HKCU\Software\{b}\NativeMessagingHosts\{name}");
-        let _ = quiet(Command::new("reg").args(["add", &key, "/ve", "/t", "REG_SZ", "/f", "/d"]).arg(&file)).spawn();
+    {
+        let key = format!(r"HKCU\Software\Mozilla\NativeMessagingHosts\{name}");
+        let _ = quiet(Command::new("reg").args(["add", &key, "/ve", "/t", "REG_SZ", "/f", "/d"]).arg(&ff_file)).spawn();
     }
-    // elsewhere each browser reads a copy in its own folder
     #[cfg(not(windows))]
-    for d in host_dirs() {
-        if d.parent().is_some_and(|p| p.is_dir()) && std::fs::create_dir_all(&d).is_ok() {
-            let _ = std::fs::write(d.join(format!("{name}.json")), j.to_string());
+    for d in firefox_host_dirs() {
+        if let Err(e) = std::fs::create_dir_all(&d) {
+            bridge_log("native-host", "register_firefox", "error", &format!("mkdir={} err={e}", d.display()));
+            continue;
+        }
+        let target = d.join(format!("{name}.json"));
+        match write_atomic(&target, &body) {
+            Ok(()) => bridge_log("native-host", "register_firefox", "ok", &format!("path={} exe={}", target.display(), exe.display())),
+            Err(e) => bridge_log("native-host", "register_firefox", "error", &format!("write={} err={e}", target.display())),
         }
     }
 }
@@ -762,43 +972,116 @@ fn host_dirs() -> Vec<PathBuf> {
     };
     names.iter().map(|n| base.join(n).join("NativeMessagingHosts")).collect()
 }
-/// Points the browser entry at `new` when it starts the program file `old`.
-pub fn move_host(old: &Path, new: &Path) {
-    let file = data_dir().join("native-host.json");
-    let Some(mut j) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { return };
-    if j["path"].as_str().map(Path::new) == Some(old) {
-        j["path"] = serde_json::json!(new);
-        let _ = std::fs::write(&file, j.to_string());
+/// The folders Firefox looks in for native messaging hosts.
+#[cfg(not(windows))]
+fn firefox_host_dirs() -> Vec<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    if home.as_os_str().is_empty() {
+        return vec![];
+    }
+    if cfg!(target_os = "macos") {
+        let mozilla = home.join("Library/Application Support/Mozilla");
+        if mozilla.is_dir() {
+            vec![mozilla.join("NativeMessagingHosts")]
+        } else {
+            vec![]
+        }
+    } else {
+        let mut dirs = vec![home.join(".mozilla/native-messaging-hosts")];
+        let flatpak = home.join(".var/app/org.mozilla.firefox");
+        if flatpak.is_dir() {
+            dirs.push(flatpak.join(".mozilla/native-messaging-hosts"));
+        }
+        dirs
     }
 }
-/// Takes the browser entry away again, when it starts this program file.
+/// Points the browser entries at `new` when they start the program file `old`.
+pub fn move_host(old: &Path, new: &Path) {
+    let update = |path: &Path| {
+        let Some(mut j) = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { return None };
+        if j["path"].as_str().map(Path::new) == Some(old) {
+            j["path"] = serde_json::json!(new);
+            let _ = std::fs::write(path, j.to_string());
+            return j["name"].as_str().filter(|n| safe_host_name(n)).map(String::from);
+        }
+        None
+    };
+    let chrome_name = update(&data_dir().join("native-host.json"));
+    let ff_name = update(&data_dir().join("native-host-firefox.json"));
+    #[cfg(not(windows))]
+    {
+        if let Some(name) = chrome_name {
+            for d in host_dirs() {
+                let _ = update(&d.join(format!("{name}.json")));
+            }
+        }
+        if let Some(name) = ff_name {
+            for d in firefox_host_dirs() {
+                let _ = update(&d.join(format!("{name}.json")));
+            }
+        }
+    }
+    #[cfg(windows)]
+    let _ = (chrome_name, ff_name);
+}
+/// Takes the browser entries away again, when they start this program file.
 pub fn unregister_host(exe: &Path) {
     let file = data_dir().join("native-host.json");
     let j: serde_json::Value = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    if j["path"].as_str().map(Path::new) != Some(exe) {
-        return;
+    if j["path"].as_str().map(Path::new) == Some(exe) {
+        if let Some(name) = j["name"].as_str().filter(|n| safe_host_name(n)) {
+            #[cfg(not(windows))]
+            for d in host_dirs() {
+                let _ = std::fs::remove_file(d.join(format!("{name}.json")));
+            }
+            #[cfg(windows)]
+            for b in [r"Google\Chrome", r"Microsoft\Edge", "Chromium"] {
+                let _ = quiet(Command::new("reg").args(["delete", &format!(r"HKCU\Software\{b}\NativeMessagingHosts\{name}"), "/f"])).status();
+            }
+        }
+        let _ = std::fs::remove_file(file);
     }
-    let Some(name) = j["name"].as_str() else { return };
-    #[cfg(not(windows))]
-    for d in host_dirs() {
-        let _ = std::fs::remove_file(d.join(format!("{name}.json")));
+    let ff_file = data_dir().join("native-host-firefox.json");
+    let fj: serde_json::Value = std::fs::read(&ff_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if fj["path"].as_str().map(Path::new) == Some(exe) {
+        if let Some(name) = fj["name"].as_str().filter(|n| safe_host_name(n)) {
+            #[cfg(not(windows))]
+            for d in firefox_host_dirs() {
+                let _ = std::fs::remove_file(d.join(format!("{name}.json")));
+            }
+            #[cfg(windows)]
+            {
+                let _ = quiet(Command::new("reg").args(["delete", &format!(r"HKCU\Software\Mozilla\NativeMessagingHosts\{name}"), "/f"])).status();
+            }
+        }
+        let _ = std::fs::remove_file(ff_file);
     }
-    #[cfg(windows)]
-    for b in [r"Google\Chrome", r"Microsoft\Edge", "Chromium"] {
-        let _ = quiet(Command::new("reg").args(["delete", &format!(r"HKCU\Software\{b}\NativeMessagingHosts\{name}"), "/f"])).status();
-    }
-    let _ = std::fs::remove_file(file);
 }
-/// Opens the add-ons page of a browser ("chrome" or "msedge").
+/// Opens the add-ons page of a browser ("chrome", "msedge" or "firefox").
 pub fn extensions_page(browser: &str) {
-    let page = if browser == "chrome" { "chrome://extensions/" } else { "edge://extensions/" };
+    let page = match browser {
+        "chrome" => "chrome://extensions/",
+        "firefox" => "about:addons",
+        _ => "edge://extensions/",
+    };
     #[cfg(windows)]
     let _ = quiet(&mut Command::new("cmd")).args(["/C", "start", "", browser, page]).status();
     #[cfg(target_os = "macos")]
-    let _ = Command::new("open").args(["-a", if browser == "chrome" { "Google Chrome" } else { "Microsoft Edge" }, page]).status();
+    {
+        let app = match browser {
+            "chrome" => "Google Chrome",
+            "firefox" => "Firefox",
+            _ => "Microsoft Edge",
+        };
+        let _ = Command::new("open").args(["-a", app, page]).status();
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let progs: &[&str] = if browser == "chrome" { &["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"] } else { &["microsoft-edge", "microsoft-edge-stable"] };
+        let progs: &[&str] = match browser {
+            "chrome" => &["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"],
+            "firefox" => &["firefox", "firefox-esr"],
+            _ => &["microsoft-edge", "microsoft-edge-stable"],
+        };
         let _ = progs.iter().find(|p| Command::new(p).arg(page).spawn().is_ok());
     }
 }

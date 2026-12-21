@@ -20,7 +20,9 @@ use std::path::PathBuf;
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().is_some_and(|a| a.starts_with("chrome-extension://")) {
+    if args.first().is_some_and(|a| a.starts_with("chrome-extension://"))
+        || args.get(1).is_some_and(|a| a == platform::FIREFOX_ADDON_ID)
+    {
         server::native_host();
         return Ok(());
     }

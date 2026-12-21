@@ -619,11 +619,13 @@ pub(super) fn time_field(ui: &mut Ui, id: &str, s: &mut String) {
     });
 }
 
-/// Brings an add-on folder made earlier up to this version.
+/// Brings an add-on folder made earlier up to this version and keeps Firefox host registered.
 pub fn refresh_addon() {
     let d = platform::data_dir().join("browser-addon");
     if d.join("manifest.json").exists() {
         let _ = write_addon(&d);
+    } else {
+        platform::register_firefox_host();
     }
 }
 pub(super) fn write_addon(d: &Path) -> std::io::Result<()> {
