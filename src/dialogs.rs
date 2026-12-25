@@ -453,7 +453,7 @@ impl App {
             Kind::Speed(_) => ("Speed limit", 340.0, 120.0),
             Kind::Delete(..) => ("Delete", 420.0, 140.0),
             Kind::Note(_) => ("Pelican Down", 420.0, 150.0),
-            Kind::Addon => ("Browser add-on", 580.0, 480.0),
+            Kind::Addon => ("Browser extensions", 580.0, if cfg!(target_os = "macos") { 620.0 } else { 480.0 }),
             Kind::About => ("About", 400.0, 214.0),
             Kind::Update(_) => ("Update available", 420.0, 200.0),
         };
@@ -708,8 +708,10 @@ impl App {
         let want = crate::server::addon_version();
         let seen = crate::server::SEEN.lock().unwrap().clone();
         let (mark, ink, text) = match &seen {
-            Some((b, v)) if *v == want => ("Done", p.good, format!("Connected: {b}, add-on {v}")),
-            Some((b, v)) => ("Again", p.warn, format!("{b} uses add-on {v}. Press the round arrow on its card to get {want}.")),
+            Some((b, _, true)) if b == "Safari" => ("Done", p.good, "Connected: Safari".to_string()),
+            Some((b, _, false)) if b == "Safari" => ("Again", p.warn, "Safari needs authorization. Open its extension popup and enter the Pelican Down token.".to_string()),
+            Some((b, v, _)) if *v == want => ("Done", p.good, format!("Connected: {b}, add-on {v}")),
+            Some((b, v, _)) => ("Again", p.warn, format!("{b} uses add-on {v}. Press the round arrow on its card to get {want}.")),
             None => ("Wait", p.quiet, "No browser is connected.".to_string()),
         };
         let mut res = Ok(());
@@ -747,6 +749,21 @@ impl App {
             });
             ui.label("4. Reload your web page.");
             quiet(ui, "The add-on starts Pelican Down when Pelican Down is closed.");
+        });
+        #[cfg(target_os = "macos")]
+        card(ui, |ui| {
+            look::caption(ui, "Safari");
+            ui.label("The macOS disk image includes a separate Safari app. Install both apps, open Pelican Down for Safari once, then enable the extension in Safari > Settings > Extensions and grant website access.");
+            ui.horizontal(|ui| {
+                if button(ui, "Open Safari") {
+                    platform::open_safari();
+                }
+                ui.hyperlink_to(
+                    "Setup guide",
+                    "https://github.com/laanaoui/pelican-down/blob/feature/safari-macos/docs/safari-extension.md",
+                );
+            });
+            quiet(ui, "On first use, open the extension popup and enter the token from ~/Library/Application Support/Pelican Down/token.");
         });
         let (doing, wrong) = crate::helper::note();
         let ready = crate::helper::complete();

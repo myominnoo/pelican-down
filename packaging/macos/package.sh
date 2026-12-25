@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Build, sign and (optionally) notarize Pelican Down for macOS:
 #
-#   dist/pelican-down-<version>-macos-<arch>.dmg   the .app on a drag-to-Applications disk image
+#   dist/pelican-down-<version>-macos-<arch>.dmg   both apps on a drag-to-Applications disk image
 #
 # Usage: packaging/macos/package.sh [--arch universal|aarch64|x86_64] [--skip-build]
+# --skip-build skips the Rust build; the Safari companion is always built.
 #
 # Signing (env):
 #   MACOS_SIGN_IDENTITY  codesign identity. Default "-" = ad-hoc: runs on this Mac only;
 #                        Gatekeeper blocks it on others.
+#   MACOS_DEVELOPMENT_TEAM  Xcode signing team. Defaults to the team in the Safari project.
 # Notarization (env; all three, and a real identity):
 #   APPLE_ID, APPLE_PASSWORD (app-specific password), APPLE_TEAM_ID
 set -euo pipefail
@@ -35,9 +37,17 @@ case "$ARCH" in
   x86_64) TARGETS=(x86_64-apple-darwin) ;;
   *) echo "unknown --arch $ARCH" >&2; exit 2 ;;
 esac
+SAFARI_ARCHS=()
+for t in "${TARGETS[@]}"; do
+  case "$t" in
+    aarch64-apple-darwin) SAFARI_ARCHS+=(arm64) ;;
+    x86_64-apple-darwin) SAFARI_ARCHS+=(x86_64) ;;
+  esac
+done
 
 export MACOSX_DEPLOYMENT_TARGET=11.0 # keep in step with LSMinimumSystemVersion
 IDENTITY="${MACOS_SIGN_IDENTITY:--}"
+DEVELOPMENT_TEAM="${MACOS_DEVELOPMENT_TEAM:-63T2Q5K857}"
 NOTARIZE=0
 if [[ "$IDENTITY" != "-" && -n "${APPLE_ID:-}" && -n "${APPLE_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
   NOTARIZE=1
@@ -52,8 +62,23 @@ fi
 
 WORK="$TARGET_DIR/macos-package"
 APP="$WORK/$APP_NAME.app"
+SAFARI_NAME="Pelican Down for Safari"
+SAFARI_PROJECT="$ROOT/build/PelicanDownSafariProbe/Pelican Down Safari Probe/Pelican Down Safari Probe.xcodeproj"
+SAFARI_SCHEME="Pelican Down Safari Probe"
+SAFARI_DERIVED="$WORK/safari-derived"
+SAFARI_BUILT_APP="$SAFARI_DERIVED/Build/Products/Release/Pelican Down Safari Probe.app"
+SAFARI_APP="$WORK/$SAFARI_NAME.app"
 rm -rf "$WORK"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+# Build and sign the containing app and its embedded Safari extension with the same identity.
+xcodebuild -project "$SAFARI_PROJECT" -scheme "$SAFARI_SCHEME" -configuration Release \
+  -destination 'generic/platform=macOS' -derivedDataPath "$SAFARI_DERIVED" \
+  CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$IDENTITY" DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
+  MARKETING_VERSION="$SHORT_VERSION" CURRENT_PROJECT_VERSION="$SHORT_VERSION" \
+  "ARCHS=${SAFARI_ARCHS[*]}" build
+ditto "$SAFARI_BUILT_APP" "$SAFARI_APP"
+codesign --verify --strict --deep --verbose=2 "$SAFARI_APP"
 
 # One binary for Apple silicon and Intel.
 inputs=()
@@ -92,9 +117,14 @@ sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP/Contents/
 sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP"
 codesign --verify --strict --deep --verbose=2 "$APP"
 if [[ "$NOTARIZE" = 1 ]]; then
-  ditto -c -k --keepParent "$APP" "$WORK/notarize.zip"
+  NOTARIZE_STAGE="$WORK/notarize"
+  mkdir -p "$NOTARIZE_STAGE"
+  ditto "$APP" "$NOTARIZE_STAGE/$APP_NAME.app"
+  ditto "$SAFARI_APP" "$NOTARIZE_STAGE/$SAFARI_NAME.app"
+  ditto -c -k --keepParent "$NOTARIZE_STAGE" "$WORK/notarize.zip"
   notarize "$WORK/notarize.zip"
   xcrun stapler staple "$APP"
+  xcrun stapler staple "$SAFARI_APP"
 fi
 
 # ---- DMG ----
@@ -102,6 +132,7 @@ DMG="$DIST/pelican-down-$VERSION-macos-$ARCH.dmg"
 STAGE="$WORK/dmg"
 mkdir -p "$STAGE"
 ditto "$APP" "$STAGE/$APP_NAME.app"
+ditto "$SAFARI_APP" "$STAGE/$SAFARI_NAME.app"
 ln -s /Applications "$STAGE/Applications"
 rm -f "$DMG"
 for try in 1 2 3; do # hdiutil fails now and then on CI ("Resource busy")

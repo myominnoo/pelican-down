@@ -263,6 +263,16 @@ impl Default for Options {
     fn default() -> Self {
         let d = downloads_dir();
         let c = |n: &str, e: &str| Category { name: n.into(), exts: e.into(), sites: String::new(), dir: d.join(n), remember: false };
+        let browsers: Vec<(String, bool)> = ["Google Chrome", "Microsoft Edge", "Opera", "Other Chromium browsers"]
+            .iter()
+            .map(|b| (b.to_string(), true))
+            .collect();
+        #[cfg(target_os = "macos")]
+        let browsers = {
+            let mut browsers = browsers;
+            browsers.push(("Safari".into(), true));
+            browsers
+        };
         Options {
             run_at_startup: false, browser_capture: true, clipboard: false, close_to_tray: true,
             auto_exts: "3GP 7Z AAC ACE AIF APK ARJ ASF AVI BIN BZ2 EXE GZ GZIP IMG ISO LZH M4A M4V MKV MOV MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PLJ PPS PPT QT R0* R1* RA RAR RM RMVB SEA SIT SITX TAR TIF TIFF WAV WMA WMV Z ZIP".into(),
@@ -277,7 +287,7 @@ impl Default for Options {
             logins: vec![], dial_entry: String::new(), dial_user: String::new(), dial_pass: Secret::default(),
             sound_done: String::new(), sound_done_on: false, sound_fail: String::new(), sound_fail_on: false,
             sound_queue: String::new(), sound_queue_on: false, speed_on: false, speed_kb: 512, dark: true, theme: 0, font: 13.0, font_scale: 2, cols: [true; 8],
-            browsers: ["Google Chrome", "Microsoft Edge", "Opera", "Other Chromium browsers"].iter().map(|b| (b.to_string(), true)).collect(),
+            browsers,
             prevent_key: "Alt".into(), force_key: "Ctrl".into(), link_menu: true, panels: true, video_ready: true, video_ready_after: 0, helper_auto: true, update_check: true, update_skip: String::new(), history: vec![], skip_addrs: String::new(), quota_warn: true, queue_panel: true, ignore_modified: false,
             dup_link: 0, proxy_retry: true, proxy_script: String::new(), proxy_http: true, proxy_https: true, ftp_pasv: true,
             dial_on: false, dial_save: false, redial: 1, redial_wait: 30, sound_start: String::new(), sound_start_on: false,
@@ -367,6 +377,8 @@ impl State {
                         i.status = Status::Paused;
                     }
                 }
+                #[cfg(target_os = "macos")]
+                ensure_safari_browser_option(&mut s.options);
                 s.short_names();
                 // the text sizes moved to a new scale: each earlier choice (Small, Normal, Large,
                 // Extra large) becomes the same choice on today's scale (12, 13, 14, 16)
@@ -408,6 +420,13 @@ impl State {
     }
     pub fn get(&self, id: u64) -> Option<&Item> {
         self.items.iter().find(|i| i.id == id)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_safari_browser_option(options: &mut Options) {
+    if !options.browsers.iter().any(|(name, _)| name == "Safari") {
+        options.browsers.push(("Safari".into(), true));
     }
 }
 
@@ -579,5 +598,15 @@ mod tests {
         assert_eq!(o.category_for("a.mp4", "http://x"), "Video");
         assert_eq!(o.category_for("a.xyz", "http://x"), "General");
         assert!(site_matches("*.a.com", "b.a.com") && !site_matches("a.com", "ba.com"));
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn old_browser_settings_gain_safari_once() {
+        let mut options = Options::default();
+        options.browsers.retain(|(name, _)| name != "Safari");
+        ensure_safari_browser_option(&mut options);
+        ensure_safari_browser_option(&mut options);
+        assert_eq!(options.browsers.iter().filter(|(name, _)| name == "Safari").count(), 1);
+        assert!(options.browsers.iter().find(|(name, _)| name == "Safari").unwrap().1);
     }
 }

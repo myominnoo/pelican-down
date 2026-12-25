@@ -18,6 +18,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  safari-scripts:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm ci --prefix tests/safari --ignore-scripts
+      - run: npm test --prefix tests/safari
+
   check:
     strategy:
       fail-fast: false

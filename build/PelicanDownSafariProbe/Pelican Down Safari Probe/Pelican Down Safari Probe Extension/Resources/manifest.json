@@ -1,0 +1,52 @@
+{
+  "manifest_version": 3,
+  "name": "Pelican Down",
+  "short_name": "Pelican Down",
+  "version": "0.4.0",
+  "description": "Send pages, links, and detected media to Pelican Down.",
+  "permissions": [
+    "activeTab",
+    "nativeMessaging",
+    "contextMenus",
+    "cookies",
+    "storage",
+    "webRequest",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "safari-capture.js",
+        "safari-content.js"
+      ],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "icon48.png"
+      ],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ]
+    }
+  ],
+  "background": {
+    "service_worker": "safari-background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Pelican Down"
+  }
+}

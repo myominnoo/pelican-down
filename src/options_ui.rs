@@ -127,7 +127,7 @@ impl App {
     fn opt_general(&mut self, ui: &mut Ui, o: &mut Options) {
         card(ui, |ui| {
             caption(ui, "Browser");
-            row(ui, "Browser add-on", 90.0, |ui| {
+            row(ui, "Browser extensions", 90.0, |ui| {
                 if button(ui, "Set up") {
                     self.open(Kind::Addon);
                 }

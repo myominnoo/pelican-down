@@ -24,3 +24,8 @@
 
 # Mac Finder files
 .DS_Store
+
+# Xcode's per-user state and local Safari experiments
+xcuserdata/
+/build/safari-probe-backup/
+/tests/safari/node_modules/

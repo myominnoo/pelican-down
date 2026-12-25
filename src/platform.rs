@@ -802,6 +802,10 @@ pub fn extensions_page(browser: &str) {
         let _ = progs.iter().find(|p| Command::new(p).arg(page).spawn().is_ok());
     }
 }
+#[cfg(target_os = "macos")]
+pub fn open_safari() {
+    let _ = Command::new("open").args(["-a", "Safari"]).spawn();
+}
 /// The icon beside the clock (Windows), in the menu bar (macOS) or in the panel (Linux), with
 /// Open, Add download, Stop all and Exit. It keeps the app reachable after its window closes.
 #[cfg(not(target_os = "linux"))]

@@ -28,8 +28,8 @@ pub fn addon_version() -> String {
     m["version"].as_str().unwrap_or("").to_string()
 }
 
-/// Browser and add-on version seen last.
-pub static SEEN: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+/// Browser, add-on version, and authorization state seen last.
+pub static SEEN: std::sync::Mutex<Option<(String, String, bool)>> = std::sync::Mutex::new(None);
 
 /// Another download manager's add-on that is switched on in the same browser.
 pub static RIVAL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
@@ -216,18 +216,23 @@ fn handle(e: &Arc<Engine>, mut s: TcpStream) -> std::io::Result<()> {
     }
     let origin = get("origin");
     let ext = origin.starts_with("chrome-extension://") || origin.starts_with("moz-extension://");
+    let is_safari = get("x-pelican-down-client").eq_ignore_ascii_case("safari");
+    let token_ok = has_valid_token(&origin, &get("x-token"), &e.token);
+    let addon = is_authorized_addon(ext, token_ok, is_safari);
     let body = serde_json::from_slice::<Incoming>(&buf[cut..cut + len]);
     if line.starts_with("GET /ping ") {
         let o = e.opts();
         let ua = get("user-agent");
-        let me = if ua.contains("Edg/") { "Microsoft Edge" } else if ua.contains("OPR/") { "Opera" } else if ua.contains("Chrome/") { "Google Chrome" } else { "Other Chromium browsers" };
-        let on = o.browser_capture && o.browsers.iter().find(|b| b.0 == me).map(|b| b.1).unwrap_or(true);
+        let me = if is_safari { "Safari" } else if ua.contains("Edg/") { "Microsoft Edge" } else if ua.contains("OPR/") { "Opera" } else if ua.contains("Chrome/") { "Google Chrome" } else { "Other Chromium browsers" };
+        let on = browser_capture_enabled(&o, me);
         let v = get("x-pelican-down-addon");
         let old = v.is_empty() && ua.contains("Chrome/") && (ext || get("sec-fetch-site") == "none");
-        if (!v.is_empty() || old) && v.len() < 20 {
+        if is_safari {
+            *SEEN.lock().unwrap() = Some((me.to_string(), String::new(), addon));
+        } else if (!v.is_empty() || old) && v.len() < 20 {
             let v = if old { "1.0".to_string() } else { v };
             *RIVAL.lock().unwrap() = percent_encoding::percent_decode_str(&get("x-pelican-down-rival")).decode_utf8_lossy().chars().take(80).collect();
-            *SEEN.lock().unwrap() = Some((me.to_string(), v.clone()));
+            *SEEN.lock().unwrap() = Some((me.to_string(), v.clone(), addon));
             // add-ons never reload themselves: a browser may leave them switched off
             let stale = v != addon_version();
             static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -236,22 +241,22 @@ fn handle(e: &Arc<Engine>, mut s: TcpStream) -> std::io::Result<()> {
                 platform::show(true);
             }
         }
-        let j = serde_json::json!({"app":"pelican-down-ok","build":build(),"addon_ready":addon_version(),"seen":SEEN.lock().unwrap().clone(),"prevent":o.prevent_key,"force":o.force_key,"menu":o.link_menu,"panels":o.panels,"prefetch":o.video_ready,"prefetch_after":o.video_ready_after,"dark":o.dark,"capture":on,"exts":o.auto_exts,"addrs":o.skip_addrs,"skip":o.skip_sites,"panel_skip":PANEL_SKIP});
+        let j = serde_json::json!({"app":"pelican-down-ok","build":build(),"addon_ready":addon_version(),"authorized":token_ok,"seen":SEEN.lock().unwrap().clone(),"prevent":o.prevent_key,"force":o.force_key,"menu":o.link_menu,"panels":o.panels,"prefetch":o.video_ready,"prefetch_after":o.video_ready_after,"dark":o.dark,"capture":on,"exts":o.auto_exts,"addrs":o.skip_addrs,"skip":o.skip_sites,"panel_skip":PANEL_SKIP});
         return reply(&mut s, 200, &j.to_string());
     }
-    let cli = line.starts_with("POST /cli ") && origin.is_empty() && !e.token.is_empty() && get("x-token") == e.token;
-    if line.starts_with("POST /quit ") && origin.is_empty() && !e.token.is_empty() && get("x-token") == e.token {
+    let cli = line.starts_with("POST /cli ") && token_ok;
+    if line.starts_with("POST /quit ") && token_ok {
         reply(&mut s, 200, r#"{"app":"pelican-down-ok"}"#)?;
         e.exit();
     }
-    if line.starts_with("POST /video ") && ext {
+    if line.starts_with("POST /video ") && addon {
         let page = body.map(|i| i.url).unwrap_or_default();
         if !page.starts_with("http") || !is_link(&page) {
             return reply(&mut s, 400, "{}");
         }
         return reply(&mut s, 200, &crate::video::list(e, &page).to_string());
     }
-    if !(cli || line.starts_with("POST /add ") && ext) {
+    if !(cli || line.starts_with("POST /add ") && addon) {
         return reply(&mut s, 403, "{}");
     }
     match body {
@@ -276,6 +281,18 @@ fn handle(e: &Arc<Engine>, mut s: TcpStream) -> std::io::Result<()> {
         Err(_) => reply(&mut s, 400, "{}"),
     }
 }
+fn has_valid_token(origin: &str, presented: &str, expected: &str) -> bool {
+    origin.is_empty() && !expected.is_empty() && presented == expected
+}
+
+fn is_authorized_addon(ext_origin: bool, token_ok: bool, is_safari: bool) -> bool {
+    ext_origin || (token_ok && is_safari)
+}
+
+fn browser_capture_enabled(options: &Options, browser: &str) -> bool {
+    options.browser_capture && options.browsers.iter().find(|b| b.0 == browser).map(|b| b.1).unwrap_or(true)
+}
+
 fn reply(s: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()> {
     write!(s, "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
 }
@@ -311,5 +328,39 @@ pub fn accept(e: &Arc<Engine>, i: Incoming) {
     if i.show {
         platform::show(true);
         e.push(Ev::Show);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safari_token_authorization_rules() {
+        let tok = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(has_valid_token("", tok, tok));
+        assert!(!has_valid_token("https://evil.example", tok, tok));
+        assert!(!has_valid_token("", "wrong", tok));
+        assert!(!has_valid_token("", "", ""));
+
+        assert!(is_authorized_addon(true, false, false));
+        assert!(is_authorized_addon(false, true, true));
+        assert!(!is_authorized_addon(false, true, false));
+        assert!(!is_authorized_addon(false, false, true));
+        assert!(!is_authorized_addon(false, false, false));
+    }
+
+    #[test]
+    fn browser_capture_respects_safari_setting() {
+        let mut options = Options::default();
+        if let Some((_, enabled)) = options.browsers.iter_mut().find(|(browser, _)| browser == "Safari") {
+            *enabled = false;
+        } else {
+            options.browsers.push(("Safari".into(), false));
+        }
+        assert!(!browser_capture_enabled(&options, "Safari"));
+        assert!(browser_capture_enabled(&options, "Google Chrome"));
+        options.browser_capture = false;
+        assert!(!browser_capture_enabled(&options, "Safari"));
     }
 }

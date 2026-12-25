@@ -168,7 +168,7 @@ impl App {
         });
     }
     fn menus(&mut self, ui: &mut Ui) {
-        if ui.button("Browser add-on").on_hover_text("Set up the Chrome and Edge add-on").clicked() {
+        if ui.button("Browser extensions").on_hover_text("Set up Chrome, Edge and Safari extensions").clicked() {
             self.open(Kind::Addon);
         }
     }
